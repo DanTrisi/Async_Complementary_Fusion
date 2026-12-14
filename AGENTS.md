@@ -89,6 +89,13 @@ their defaults.
 
 ## Output frames
 
+Message samples and field map: `messages/` holds one real message per topic
+(`driver.json`, `calibrated_imu.json`, `htc.json`; `ego_state_1.json` is frame 3005 of
+the test_3.bag replay with fc_delta 0.03, fc_p 0.01, gauss) and `messages_map.pdf`
+(source `messages_map.tex`, build with `pdflatex messages_map.tex`), which lists every
+field of the 3 inputs and of the output, marks the fields the plugin reads and shows
+which symbol each becomes. Keep it in sync when an output field changes.
+
 Topic: `ego_state_1`, one frame per valid `driver` message. No frame (and the
 pose restarts from 0) on the first driver, after a time jump (|dt| > 1 s) and
 after an encoder jump (> 1024 ticks in one step); the last two also emit an

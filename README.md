@@ -12,6 +12,10 @@ are compared with the chain at their own time, gated against outliers, and when
 the HTC is lost the correction is held and the frame carries a warning.
 Algorithm outline (flowchart with every formula, parameter and symbol):
 [docs/algorithm_outline.pdf](docs/algorithm_outline.pdf).
+Input and output messages: one sample each in [messages/](messages/)
+(`driver.json`, `calibrated_imu.json`, `htc.json` in, `ego_state_1.json` out), and a
+map of every field with type, unit, observed range and meaning in
+[messages/messages_map.pdf](messages/messages_map.pdf).
 Details, tuning and every output field: [AGENTS.md](AGENTS.md).
 
 *Required MADS version: 3.0.0.*
