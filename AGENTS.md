@@ -39,7 +39,11 @@ compares each innovation with the last accepted one; with no accepted sample for
 the correction starts after `htc.init_samples` consistent samples. Cutoffs tuned
 on test_3.bag (step 7, see "Tuning"). The math is in
 [`src/async_fusion.hpp`](src/async_fusion.hpp) (class `AsyncFusion`, no MADS, no JSON);
-`src/async_fusion.cpp` is the shell: parsing, timing checks, output.
+`src/async_fusion.cpp` is the shell: parsing, timing checks, output, and the short
+test `main()`. The tests are in `src/async_fusion_tests.hpp` (namespace `af_test`, one
+function per group, run by `af_test::run_all()`), the `--replay` mode in
+`src/async_fusion_replay.hpp`. Both are included at the end of `async_fusion.cpp`,
+not compiled on their own, because they use its file-static parsing helpers.
 
 - Behavior: **filter** — host agent `mads filter`
 - Class: `Async_fusionPlugin` in [`src/async_fusion.cpp`](src/async_fusion.cpp)
@@ -173,7 +177,8 @@ smoothest at τ = 0), so the latency buffer is a safeguard, not a gain here.
 - All plugin logic must be reachable from the test `main()` at the bottom of
   the source file, and that test must be deterministic and self-checking:
   assert on both the returned status and the payload, and exit non-zero on
-  failure.
+  failure. New checks go in a `test_*()` group in `src/async_fusion_tests.hpp`
+  (add the group to `run_all()`), not in `main()`.
 - An exception must never escape a plugin method: catch it, set `_error` and
   return `return_type::error`.
 - Never block, sleep or busy-wait inside a plugin method.
@@ -186,6 +191,7 @@ Windows (multi-config generator, so `--config Release`):
 cmake -Bbuild -DCMAKE_INSTALL_PREFIX="$(mads -p)"
 cmake --build build --config Release
 .\build\Release\async_fusion.exe            # the standalone test driver (exit != 0 on failure)
+ctest --test-dir build -C Release            # same tests through CTest
 .\build\Release\async_fusion.exe --replay inputs.jsonl fc_p=0.1   # offline replay, see Tuning
 mads inspect_plugin build/Release/async_fusion.plugin
 mads filter build/Release/async_fusion.plugin -n async_fusion

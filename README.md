@@ -84,7 +84,9 @@ defaults above (tuned on test_3.bag).
 `async_fusion.exe` (in `build/Release` on Windows) runs the self-checking tests:
 parsing, timing checks, odometry, gyro integration, HTC yaw and unwrap, the
 low-pass, the complementary filter, latency, gate, timeout and initialisation.
-It prints one `OK`/`FAIL` line per check and exits non-zero on any failure.
+It prints one `OK`/`FAIL` line per check and exits non-zero on any failure
+(`ctest --test-dir build -C Release` runs it too). The tests are in
+`src/async_fusion_tests.hpp`.
 
 `async_fusion.exe --replay inputs.jsonl [key=value ...] [--drop-htc FROM:TO ...]`
 replays a recording made with `mads echo driver calibrated_imu htc --jsonl` through

@@ -138,6 +138,16 @@ include_directories(${json_SOURCE_DIR}/include)
 # Link to MADS::Plugin to get the correct include directories
 add_plugin(async_fusion LIBS MADS::Plugin)
 
+# TESTS ########################################################################
+# ctest -C Release runs the self-checking test executable (tests in
+# src/async_fusion_tests.hpp); the target is the .plugin itself on macOS
+enable_testing()
+if(APPLE)
+  add_test(NAME async_fusion_tests COMMAND async_fusion)
+else()
+  add_test(NAME async_fusion_tests COMMAND async_fusion_main)
+endif()
+
 
 # INSTALL ######################################################################
 if(APPLE)
