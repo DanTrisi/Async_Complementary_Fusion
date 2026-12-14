@@ -1,0 +1,463 @@
+% Algorithm outline of the async_fusion MADS plugin (plugins/async_fusion).
+% Same layout as the course "Algorithm outline", with the formulas actually implemented:
+% event-driven (one step per driver message, real dt), asynchronous gyro and HTC,
+% complementary filter written as  q^F = q^E + c_q  (q^E: encoder-gyro estimate, c_q = H^LP{q^H - q^E}).
+% Notation of the course outline: E, G, EG, H, F, LP, HP.
+% Build:  pdflatex algorithm_outline.tex
+\documentclass[border=8pt]{standalone}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usepackage{array}
+\usetikzlibrary{positioning,arrows.meta,calc,fit,backgrounds}
+
+% colours (same meaning as the course outline)
+\definecolor{encF}{HTML}{E3F5DC}\definecolor{encD}{HTML}{4C9A2A}
+\definecolor{gyrF}{HTML}{DDEBFA}\definecolor{gyrD}{HTML}{2F6DB5}
+\definecolor{htcF}{HTML}{FFF2CC}\definecolor{htcD}{HTML}{D79B00}
+\definecolor{manF}{HTML}{FDE2DD}\definecolor{manD}{HTML}{D9534F}
+\definecolor{attF}{HTML}{EDE3F6}\definecolor{attD}{HTML}{8E5BB5}
+\definecolor{posF}{HTML}{DCEFF7}\definecolor{posD}{HTML}{2C8EB5}
+\definecolor{updF}{HTML}{FCE4EC}\definecolor{updD}{HTML}{D6336C}
+\definecolor{prvF}{HTML}{E6E6E6}\definecolor{prvD}{HTML}{555555}
+\definecolor{fusF}{HTML}{D9D2E9}\definecolor{fusD}{HTML}{5B4A8A}
+
+\tikzset{
+  >={Stealth[length=2.6mm]},
+  every node/.style={font=\small},
+  sensor/.style={draw=#1D, fill=#1F, very thick, rounded corners=3pt, align=center,
+                 minimum height=13mm, text width=60mm},
+  step/.style={draw=#1D, fill=#1F, dashed, thick, rounded corners=2pt, align=center,
+               inner sep=5pt, text width=80mm},
+  wide/.style={text width=150mm},
+  arr/.style={->, thick},
+  note/.style={font=\footnotesize\itshape, align=left, text width=60mm},
+}
+\newcommand{\ttl}[1]{\textbf{#1}\\[3pt]}
+\definecolor{iniC}{HTML}{1F4FBF}\definecolor{hcC}{HTML}{C0392B}
+% parameter read from mads.ini [async_fusion]: exact key name
+\newcommand{\ini}[1]{\textcolor{iniC}{\texttt{#1}}}
+% constant hardcoded in the plugin source
+\newcommand{\hc}[1]{\textcolor{hcC}{#1}}
+% parameter line at the bottom of a box
+\newcommand{\prm}[1]{\\[4pt]{\scriptsize #1}}
+
+\begin{document}
+\begin{tikzpicture}[node distance=7mm and 8mm]
+
+% ------------------------------------------------------------------ title
+\node[font=\LARGE\bfseries, anchor=west] (title) at (0,3.3)
+  {Algorithm outline: \texttt{async\_fusion} (MADS filter, \texttt{ego\_state\_1})};
+\node[font=\normalsize, align=left, text width=300mm, below=1mm of title.south west, anchor=north west]
+  {Event-driven: every \texttt{driver} message is one step $k$ with the real
+   $\Delta t_k = t_k - t_{k-1}$ from \texttt{timestamp}; \texttt{calibrated\_imu} and
+   \texttt{htc} only update internal state when they arrive.\\[2pt]
+   Parameters: \ \ini{blue\_key} = read from \texttt{mads.ini} \texttt{[async\_fusion]} (exact key) \qquad
+   \hc{red} = hardcoded in \texttt{async\_fusion.hpp/.cpp}\\
+   \ini{sub\_topic} = [\texttt{driver}, \texttt{calibrated\_imu}, \texttt{htc}], \ \ini{pub\_topic} = \texttt{ego\_state\_1}};
+
+% ------------------------------------------------------------------ sensors
+\node[sensor=enc] (enc) at (4.5,0)
+  {\textbf{Wheel encoders} (\texttt{driver}, $\sim$125 Hz)\\ $n_{L,k},\ n_{R,k}$ at $t_k$ \ \ \textit{triggers the step}};
+\node[sensor=gyr] (gyr) at (14.5,0)
+  {\textbf{Gyroscope} (\texttt{calibrated\_imu}, $\sim$50 Hz)\\ $\omega_{G,j}$ at $t_j$ \ \ \textit{asynchronous}};
+\node[sensor=htc] (htc) at (26.5,0)
+  {\textbf{HTC Vive} (\texttt{htc}, $\sim$10 Hz)\\ $x^H,\ y^H,\ R^H$ at $t_H$ \ \ \textit{asynchronous}};
+
+% ------------------------------------------------------------------ A. gyro accumulator (on IMU)
+\node[step=gyr, below=of gyr] (A)
+  {\ttl{A. On IMU message: cumulative gyro angle}
+   $\Gamma_j = \Gamma_{j-1} + (t_j - t_{j-1})\,\dfrac{\omega_{G,j} + \omega_{G,j-1}}{2}$\\[4pt]
+   \footnotesize restart ($\Gamma_j = 0$) if $|t_j - t_{j-1}| > a_{\max}$ (gap or time jump);\\
+   reject if $-a_{\max} \le t_j - t_{j-1} \le 0$ (duplicate / out of order)
+   \prm{$a_{\max}$ = \ini{imu.max\_age}}};
+
+% ------------------------------------------------------------------ B. HTC (on HTC)
+\node[step=htc, below=of htc] (B1)
+  {\ttl{B1. On HTC message: yaw and unwrap}
+   $\delta^H_{\text{raw}} = \operatorname{atan2}(R^H_{10},\, R^H_{00})$ \quad (never \texttt{attitude[2]})\\[3pt]
+   $\delta^H \leftarrow \delta^H + \operatorname{wrap}_{\pi}\!\big(\delta^H_{\text{raw}} - \delta^H_{\text{raw,prev}}\big)$\\[3pt]
+   \footnotesize reject if $\sqrt{(R^H_{00})^2 + (R^H_{10})^2} < \hc{0.5}$ (tracker $x$ axis within $30^\circ$ of vertical);\\
+   reject if $-\tau_{\text{to}} \le t_H - t_{H,\text{prev}} \le 0$ (duplicate / out of order);\\
+   accept if $t_H < t_{H,\text{prev}} - \tau_{\text{to}}$ (time jump, e.g.\ bag restarted):\\
+   unwrap continues (same arena frame);\\
+   the matching driver jump resets the chain
+   \prm{$\tau_{\text{to}}$ = \ini{htc.timeout}, \ \ \hc{0.5}: hardcoded}};
+\node[step=htc, below=of B1] (B2)
+  {\ttl{B2. Innovation at the HTC time (latency-proof)}
+   encoder--gyro estimate at $t_H$, linearly interpolated in the 1 s buffer:
+   $x^E(t_H),\ y^E(t_H),\ \delta^{EG}(t_H)$\\[4pt]
+   innovation $d_q$ = HTC minus encoder--gyro estimate, at $t_H$:\\[2pt]
+   $d_x = x^H - x^E(t_H), \quad d_y = y^H - y^E(t_H)$\\[2pt]
+   $d_\delta = c_{\delta,k-1} + \operatorname{wrap}_{\pi}\!\big(\delta^H - \delta^{EG}(t_H) - c_{\delta,k-1}\big)$\\[2pt]
+   \footnotesize before the initialisation $c_{\delta,k-1}$ is replaced by the previous candidate $\bar d_\delta$ (0 for the first sample)\\
+   usually $t_{k-1} < t_H \le t_k$: evaluated at driver $k$, after step 5; \ $t_H > t_k$: point at $t_k$;\\
+   $t_H$ older than the buffer: rejected
+   \prm{buffer span \hc{1 s}}};
+\node[step=htc, below=of B2] (B3)
+  {\ttl{B3. Outlier gate and initialisation}
+   $\bar d_q$ = last accepted innovation, \ $t_{\text{acc}}$ = its time $t_H$\\[3pt]
+   $T = t_H - t_{\text{acc}}$ \ (since the last htc accepted sample)\\[3pt]
+   accept if \ $|d_\delta - \bar d_\delta| \le g_\delta + 3\sigma_G T$ \ and\\
+   $\big\| (d_x,d_y) - (\bar d_x,\bar d_y) \big\| \le g_p + \dot g_p T$\\[3pt]
+   else reject; \ if $T > T_{\text{rs}}$: accept anyway (resync)\\[3pt]
+   accepted: $\bar d \leftarrow d$, \ $t_{\text{acc}} \leftarrow t_H$\\[3pt]
+   \fbox{\begin{minipage}{0.92\linewidth}\centering
+   \textbf{Initialisation} (once, before the correction starts)\\[2pt]
+   each sample is a candidate ($\bar d \leftarrow d$), gated against the previous one;\\
+   one outside the gate restarts the count. After $N_{\text{init}}$\\
+   consecutive consistent samples the 3 low-pass filters start at steady state:\\[2pt]
+   $c_q = \bar d_q,\ \ z_{2,q} = z_{3,q} = 0, \quad q \in \{\delta, x, y\}$
+   \end{minipage}}
+   \prm{$g_\delta$ = \ini{htc.gate\_yaw}, \ $\sigma_G$ = \ini{imu.sigma\_gyro}, \ factor \hc{3},
+        \ $g_p$ = \ini{htc.gate\_pos}, \ $\dot g_p$ = \ini{htc.gate\_pos\_rate},\\
+        $T_{\text{rs}}$ = \ini{htc.gate\_resync}, \ $N_{\text{init}}$ = \ini{htc.init\_samples}}};
+
+% ------------------------------------------------------------------ 1. encoders
+\node[step=enc, below=of enc] (S1)
+  {\ttl{1. Encoder increments}
+   $\Delta n_{L,k} = n_{L,k} - n_{L,k-1}, \quad \Delta n_{R,k} = n_{R,k} - n_{R,k-1}$\\[4pt]
+   $\Delta s_{L,k} = \dfrac{2\pi r}{N}\,\Delta n_{L,k}, \quad \Delta s_{R,k} = \dfrac{2\pi r}{N}\,\Delta n_{R,k}$\\[5pt]
+   $\Delta s^E_k = \dfrac{\Delta s_{R,k} + \Delta s_{L,k}}{2}, \quad
+    \Delta\delta^E_k = \dfrac{\Delta s_{R,k} - \Delta s_{L,k}}{b}$
+   \prm{$r$ = \ini{wheel\_radius}, \ $b$ = \ini{wheel\_base}, \ $N$ = \ini{ticks\_per\_rev}}};
+
+% ------------------------------------------------------------------ 2. gyro increment
+\node[step=gyr, below=of A] (S2)
+  {\ttl{2. Gyro increment over $[t_{k-1},\, t_k]$}
+   $\Gamma(t_k)$: trapezoid on $\omega$ interpolated between samples,\\
+   or $\Gamma_j + \omega_{G,j}(t_k - t_j)$ after the last one (ZOH)\\[4pt]
+   $\Delta\delta^G_k = \Gamma(t_k) - \Gamma(t_{k-1}) - b_G\,\Delta t_k$\\[3pt]
+   \footnotesize gyro lost if the nearest sample is farther than $a_{\max}$ from $t_k$,\\
+   or if $\Gamma(t_{k-1})$ was not available (previous step lost, or gyro restarted)
+   \prm{$b_G$ = \ini{imu.bias}, \ $a_{\max}$ = \ini{imu.max\_age}}};
+
+% ------------------------------------------------------------------ 3. weights
+\node[step=man, below=11mm of S2, xshift=3mm] (S3)
+  {\ttl{3. Maneuver-dependent weights}
+   $\mu_k = \dfrac{|\Delta s_{R,k} - \Delta s_{L,k}|}{|\Delta s_{R,k}| + |\Delta s_{L,k}| + \varepsilon}, \quad
+    v_k = \dfrac{|\Delta s_{R,k}| + |\Delta s_{L,k}|}{2\,\Delta t_k}$\\[6pt]
+   $\rho_k = 1 - e^{-(v_k / v_{\text{ref}})^2}$ \ \ (\ini{"gauss"}) \quad
+   \footnotesize or \ $\tanh(v_k/v_{\text{ref}})$ \ (\ini{"tanh"})\normalsize\\[4pt]
+   $\xi_{R,k} = \rho_k\,\big[\xi_S + (\xi_T - \xi_S)\,\mu_k\big]$\\[4pt]
+   $w_G = \dfrac{\xi_{R,k}^2}{1 + \xi_{R,k}^2}, \quad w_E = 1 - w_G$
+   \quad \footnotesize($w_G = 0$ if gyro lost)
+   \prm{$\varepsilon$ = \hc{$10^{-9}$ m}, \ $f_\rho$ = \ini{rho\_function}, \ $v_{\text{ref}}$ = \ini{rho\_speed\_ref},
+        \ $\xi_S$ = \ini{xi\_straight}, \ $\xi_T$ = \ini{xi\_turn}}};
+
+% ------------------------------------------------------------------ 4. attitude fusion
+\node[step=att, below=of S3] (S4)
+  {\ttl{4. Encoder--gyro attitude fusion}
+   $\Delta\delta^{EG}_k = w_E\,\Delta\delta^E_k + w_G\,\Delta\delta^G_k$};
+
+% ------------------------------------------------------------------ 5. relative attitude
+\node[step=att, below=of S4] (S5)
+  {\ttl{5. Relative attitude \ \normalfont\footnotesize(course step 5)}
+   $\delta^{EG}_k = \delta^{EG}_{k-1} + \Delta\delta^{EG}_k$\\[3pt]
+   \footnotesize buffer gets $(t_k,\ \delta^{EG}_k)$ and a provisional $(x^E_k, y^E_k)$
+   with heading $\delta^F_{k-1} + \tfrac12\Delta\delta^{EG}_k$ (for the gate, replaced in 7)};
+
+% ------------------------------------------------------------------ 6. attitude complementary filter
+% below both step 5 and B3 (B3 is the taller column)
+\node[step=pos, text width=128mm, anchor=north] (S6) at ($(S5.south |- B3.south)+(12mm,-10mm)$)
+  {\ttl{6. Attitude complementary filter \ \normalfont\footnotesize(course step 6)}
+   $c_\delta = \delta^F - \delta^{EG} = H^{LP}(s)\{\delta^H - \delta^{EG}\}$, \ with $\delta^H - \delta^{EG} \approx \bar d_\delta$\\[3pt]
+   \setlength{\fboxsep}{4pt}\setlength{\fboxrule}{0.6pt}%
+   \fcolorbox{posD}{white}{\begin{minipage}{0.96\linewidth}\centering
+   \textbf{Filter update over $[t_{k-1}, t_k]$:} \
+   $(c_{\delta,k-1},\ z_{2,\delta,k-1},\ z_{3,\delta,k-1}) \ \longrightarrow\ (c_{\delta,k},\ z_{2,\delta,k},\ z_{3,\delta,k})$\\[5pt]
+   \fcolorbox{encD}{encF}{\begin{minipage}[c]{0.56\linewidth}\centering
+     \textbf{HTC alive} ($t_k - t_{\text{acc}} \le \tau_{\text{to}}$)\\[2pt]
+     integrate, \ $e = \bar d_q - c_q$:\\[2pt]
+     $\dot c_q = k_1 e + z_{2,q}, \ \ \dot z_{2,q} = k_2 e + z_{3,q}, \ \ \dot z_{3,q} = k_3 e$\\[2pt]
+     $k_1 = \hc{2}\,\omega_c,\ k_2 = \hc{2}\,\omega_c^2,\ k_3 = \omega_c^3, \ \ \omega_c = 2\pi f_{c,\delta}$\\[1pt]
+     \footnotesize RK4, $\omega_c h \le \hc{0.05}$\\[3pt]
+     \normalsize output: \ $\boldsymbol{c_{\delta,k}}$ \ (and $z_{2,\delta,k},\, z_{3,\delta,k}$)
+   \end{minipage}}%
+   \hfill\raisebox{-0.5ex}{\textbf{or}}\hfill
+   \fcolorbox{manD}{manF}{\begin{minipage}[c]{0.33\linewidth}\centering
+     \textbf{HTC lost} ($> \tau_{\text{to}}$, \texttt{warning})\\[2pt]
+     no integration, coast:\\[2pt]
+     $m=0$: \ $c_{q,k} = c_{q,k-1}$\\[1pt]
+     $m=1$: \ $+\,z_{2,q}\Delta t_k$\\[1pt]
+     $m=2$: \ $+\,z_{2,q}\Delta t_k + z_{3,q}\tfrac{\Delta t_k^2}{2}$
+   \end{minipage}}\\[5pt]
+   $H^{LP}(s) = \dfrac{2\omega_c s^2 + 2\omega_c^2 s + \omega_c^3}{s^3 + 2\omega_c s^2 + 2\omega_c^2 s + \omega_c^3},
+    \quad H^{HP}(s) = 1 - H^{LP}(s) = \dfrac{s^3}{s^3 + \dots}$
+   \end{minipage}}\\[3pt]
+   {\footnotesize before the initialisation $c_q = 0$ (no update); in the initialisation step: set by B3, no integration}\\[3pt]
+   $\delta^F_k = \delta^{EG}_k + c_{\delta,k}$
+   \prm{$f_{c,\delta}$ = \ini{fc\_delta}, \ $\tau_{\text{to}}$ = \ini{htc.timeout}, \ $m$ = \ini{htc.coast\_order},
+        \ coefficients \hc{$(2, 2, 1)$}: 3rd-order Butterworth}};
+
+% ------------------------------------------------------------------ 7. encoder position
+\node[step=pos, text width=70mm] (S7) at (S1 |- S6)
+  {\ttl{7. Encoder position \ \normalfont\footnotesize(course step 7)}
+   $\bar\delta^F_k = \dfrac{\delta^F_{k-1} + \delta^F_k}{2} = \delta^F_{k-1} + \dfrac{\Delta\delta^F_k}{2}$\\[4pt]
+   $x^E_k = x^E_{k-1} + \Delta s^E_k \cos\bar\delta^F_k$\\[2pt]
+   $y^E_k = y^E_{k-1} + \Delta s^E_k \sin\bar\delta^F_k$\\[4pt]
+   \footnotesize fused heading: $x^E, y^E$ live in the arena frame;\\
+   final $(t_k, x^E_k, y^E_k, \delta^{EG}_k)$ into the buffer
+   \prm{buffer span \hc{1 s}}};
+
+% ------------------------------------------------------------------ 8-9. position complementary filters
+\node[step=pos, below=of S6, text width=128mm] (S8)
+  {\ttl{8--9. Position complementary filters \ \normalfont\footnotesize(course steps 8, 9)}
+   $c_x = x^F - x^E = H^{LP}(s)\{x^H - x^E\}$, \ with $x^H - x^E \approx \bar d_x$\\[2pt]
+   $c_y = y^F - y^E = H^{LP}(s)\{y^H - y^E\}$, \ with $y^H - y^E \approx \bar d_y$\\[2pt]
+   {\footnotesize a sample accepted in this step: $\bar d_x, \bar d_y$ recomputed on the final $x^E_k, y^E_k$}\\[3pt]
+   \setlength{\fboxsep}{4pt}\setlength{\fboxrule}{0.6pt}%
+   \fcolorbox{posD}{white}{\begin{minipage}{0.96\linewidth}\centering
+   \textbf{Filter update over $[t_{k-1}, t_k]$:} \
+   $(c_{q,k-1},\ z_{2,q,k-1},\ z_{3,q,k-1}) \ \longrightarrow\ (c_{q,k},\ z_{2,q,k},\ z_{3,q,k})$\\[5pt]
+   \fcolorbox{encD}{encF}{\begin{minipage}[c]{0.56\linewidth}\centering
+     \textbf{HTC alive} ($t_k - t_{\text{acc}} \le \tau_{\text{to}}$)\\[2pt]
+     integrate, \ $e = \bar d_q - c_q$:\\[2pt]
+     $\dot c_q = k_1 e + z_{2,q}, \ \ \dot z_{2,q} = k_2 e + z_{3,q}, \ \ \dot z_{3,q} = k_3 e$\\[2pt]
+     $k_1 = \hc{2}\,\omega_c,\ k_2 = \hc{2}\,\omega_c^2,\ k_3 = \omega_c^3, \ \ \omega_c = 2\pi f_{c,p}$\\[1pt]
+     \footnotesize RK4, $\omega_c h \le \hc{0.05}$\\[3pt]
+     \normalsize output: \ $\boldsymbol{c_{x,k}},\ \boldsymbol{c_{y,k}}$ \ (and $z_{2,q,k},\, z_{3,q,k}$)
+   \end{minipage}}%
+   \hfill\raisebox{-0.5ex}{\textbf{or}}\hfill
+   \fcolorbox{manD}{manF}{\begin{minipage}[c]{0.33\linewidth}\centering
+     \textbf{HTC lost} ($> \tau_{\text{to}}$, \texttt{warning})\\[2pt]
+     no integration, coast:\\[2pt]
+     $m=0$: \ $c_{q,k} = c_{q,k-1}$\\[1pt]
+     $m=1$: \ $+\,z_{2,q}\Delta t_k$\\[1pt]
+     $m=2$: \ $+\,z_{2,q}\Delta t_k + z_{3,q}\tfrac{\Delta t_k^2}{2}$
+   \end{minipage}}\\[5pt]
+   $q \in \{x, y\}$; \ $H^{LP}(s)$, $H^{HP}(s)$: same as 6, with $\omega_c = 2\pi f_{c,p}$
+   \end{minipage}}\\[3pt]
+   {\footnotesize before the initialisation $c_q = 0$ (no update); in the initialisation step: set by B3 with the recomputed $\bar d_x, \bar d_y$, no integration}\\[3pt]
+   $x^F_k = x^E_k + c_{x,k}, \qquad y^F_k = y^E_k + c_{y,k}$
+   \prm{$f_{c,p}$ = \ini{fc\_p}, \ $\tau_{\text{to}}$ = \ini{htc.timeout}, \ $m$ = \ini{htc.coast\_order},
+        \ coefficients \hc{$(2, 2, 1)$}: 3rd-order Butterworth}};
+
+% ------------------------------------------------------------------ 10. fused pose
+\node[draw=fusD, fill=fusF, very thick, rounded corners=3pt, align=center, text width=150mm,
+      below=of S8] (S9)
+  {\ttl{10. Fused pose at $k$ \ $\to$ \texttt{ego\_state\_1}}
+   $x^F_k, \quad y^F_k, \quad \delta^F_k$\\[4pt]
+   \textbf{publish} (one JSON document per driver message; none on the first driver or on \texttt{error}):\\[2pt]
+   \footnotesize\renewcommand{\arraystretch}{1.1}%
+   \begin{tabular}{@{}>{\ttfamily}l l@{}}
+    \{ "pose": & \{\texttt{"x"}: $x^F_k$, \texttt{"y"}: $y^F_k$, \texttt{"yaw"}: $\delta^F_k$\} \quad [m, m, rad, yaw unwrapped]\\
+    \ \ "chain": & \{\texttt{"x"}: $x^E_k$, \texttt{"y"}: $y^E_k$, \texttt{"yaw"}: $\delta^{EG}_k$\}\\
+    \ \ "correction": & \{\texttt{"on"}: true/false, \texttt{"x"}: $c_{x,k}$, \texttt{"y"}: $c_{y,k}$, \texttt{"yaw"}: $c_{\delta,k}$\}\\
+    \ \ "odom": & \{\texttt{"ds"}: $\Delta s^E_k$, \texttt{"d\_delta"}: $\Delta\delta^E_k$\}\\
+    \ \ "attitude": & \{\texttt{"d\_delta\_E"}: $\Delta\delta^E_k$, \texttt{"d\_delta\_G"}: $\Delta\delta^G_k$,
+                       \texttt{"d\_delta\_EG"}: $\Delta\delta^{EG}_k$, \texttt{"mu"}: $\mu_k$, \texttt{"rho"}: $\rho_k$,\\
+                     & \ \texttt{"xi"}: $\xi_{R,k}$, \texttt{"w\_gyro"}: $w_G$, \texttt{"gyro\_ok"}: true/false\}\\
+    \ \ "htc": & \{\texttt{"x"}: $x^H$, \texttt{"y"}: $y^H$, \texttt{"yaw"}: $\delta^H$, \texttt{"age"}: $t_k - t_{\text{acc}}$,
+                  \texttt{"stale"}, \texttt{"accepted"}: true/false,\\
+               & \ \texttt{"n\_accepted"}, \texttt{"n\_rejected"}, \texttt{"n\_resyncs"}\} \quad (once an HTC sample has arrived)\\
+    \ \ "t": & $t_k$, \ \texttt{"dt"}: $\Delta t_k$, \ \texttt{"n\_imu"}, \texttt{"n\_htc"}: messages since the previous driver\\
+    \ \ "timestamp", & \texttt{"timecode"}: copied from the \texttt{driver} message (bag time); \ \texttt{"agent\_id"} if set\\
+    \ \ "warning": & \{\texttt{"process"}: \texttt{"HTC lost for \dots\ s: correction coasting"}\}\\
+                   & \ (added by MADS, only when the HTC is lost)\\
+    \ \ "hostname" \} & added by MADS
+   \end{tabular}};
+
+% ------------------------------------------------------------------ 11. update
+\node[step=upd, below=of S9, text width=120mm] (S10)
+  {\ttl{11. Update stored states for the next driver}
+   $n_{L,k-1} \leftarrow n_{L,k}, \ \ n_{R,k-1} \leftarrow n_{R,k}, \ \
+    \Gamma(t_{k-1}) \leftarrow \Gamma(t_k) \ (\text{invalid if gyro lost}), \ \ t_{k-1} \leftarrow t_k$\\[2pt]
+   $(x^E, y^E, \delta^{EG}, \delta^F)_{k-1} \leftarrow (x^E, y^E, \delta^{EG}, \delta^F)_k, \ \
+    (c_q, z_{2,q}, z_{3,q})_{k-1} \leftarrow (c_q, z_{2,q}, z_{3,q})_k$};
+
+% previous state
+\node[draw=prvD, fill=prvF, thick, rounded corners=3pt, align=center, text width=60mm,
+      left=12mm of S10] (prev)
+  {\textbf{Previous state} $(k-1)$\\ $n_{L,k-1},\ n_{R,k-1},\ \Gamma(t_{k-1}),\ t_{k-1}$\\
+   $x^E_{k-1},\ y^E_{k-1},\ \delta^{EG}_{k-1},\ \delta^F_{k-1}$\\ $c_{q,k-1},\ z_{2,q,k-1},\ z_{3,q,k-1}$};
+
+% ------------------------------------------------------------------ arrows
+% every arrow carries the variables it propagates (lab = label style)
+\tikzset{lab/.style={font=\footnotesize, fill=white, inner sep=1.5pt, text=black!80}}
+\draw[arr] (enc) -- (S1) node[midway, right, lab] {$n_{L,k},\ n_{R,k},\ t_k$};
+\draw[arr] (gyr) -- (A) node[midway, right, lab] {$\omega_{G,j},\ t_j$};
+\draw[arr] (A) -- (S2) node[midway, right, lab] {$(t,\ \omega_G,\ \Gamma)_{j-1},\ (t,\ \omega_G,\ \Gamma)_{j}$};
+\draw[arr] (htc) -- (B1) node[midway, right, lab] {$x^H,\ y^H,\ R^H,\ t_H$};
+\draw[arr] (B1) -- (B2) node[midway, right, lab] {$x^H,\ y^H,\ \delta^H,\ t_H$};
+\draw[arr] (B2) -- (B3) node[midway, right, lab] {$d_\delta,\ d_x,\ d_y,\ t_H$};
+% 1 -> 3: wheel displacements; 1 -> 4: encoder attitude increment
+\draw[arr] (S1.east) -- ++(14mm,0) |- (S3.west)
+  node[pos=0.3, rotate=90, anchor=south, lab] {$\Delta s_{L,k},\ \Delta s_{R,k},\ \Delta t_k$};
+\draw[arr] ([yshift=-5mm]S1.east) -- ++(4mm,0) |- (S4.west)
+  node[pos=0.75, above, lab] {$\Delta\delta^E_k$};
+% 2 -> 3: gyro availability; 2 -> 4: gyro attitude increment
+\draw[arr] (S2.south) -- (S2.south |- S3.north) node[midway, right, lab] {gyro valid / lost};
+\draw[arr] (S2.east) -- ++(6mm,0) |- (S4.east) node[pos=0.25, right, lab] {$\Delta\delta^G_k$};
+\draw[arr] (S3) -- (S4) node[midway, right, lab] {$w_E,\ w_G$};
+% attitude chain: 4 -> 5 -> 6
+\draw[arr] (S4) -- (S5) node[midway, right, lab] {$\Delta\delta^{EG}_k$};
+\draw[arr] (S5.south -| S6.north) -- (S6.north) node[pos=0.75, left, lab] {$\delta^{EG}_k$};
+% 1 -> 7 and 6 -> 7: position with the mean fused heading
+\draw[arr] (S1.south) -- (S7.north) node[midway, left, lab] {$\Delta s^E_k$};
+\draw[arr] (S6.west) -- (S7.east) node[midway, above, lab, align=center] {$\delta^F_{k-1}$\\ $\delta^F_k$};
+% 7 -> 8-9
+\draw[arr] (S7.south) |- (S8.west) node[pos=0.3, left, lab] {$x^E_k,\ y^E_k$};
+% buffer -> HTC innovation (dashed)
+\coordinate (bus) at ($(S6.north)+(0,4mm)$);
+\coordinate (xB) at ($(B2.west)+(-7mm,0)$);
+\draw[arr, dashed] ([xshift=-8mm]S7.north east) -- ([xshift=-8mm]S7.north east |- bus)
+  -- (bus -| xB)
+  -- (xB |- B2.west) node[pos=0.45, rotate=90, anchor=north, lab]
+     {buffer $\{(t_i,\ x^E_i,\ y^E_i,\ \delta^{EG}_i) : t_k - t_i \le 1\ \text{s}\}$}
+  -- (B2.west);
+% HTC -> 6 and 8-9
+\draw[arr] (B3.south) |- (S6.east) node[pos=0.2, right, lab] {$\bar d_\delta,\ t_{\text{acc}}$};
+\draw[arr] ([xshift=-12mm]B3.south) |- (S8.east) node[pos=0.3, right, lab] {$\bar d_x,\ \bar d_y,\ t_{\text{acc}}$};
+% 6 and 8-9 -> 10
+% route right of both boxes: box 10 is wider than box 6
+\coordinate (xF) at ($(S9.east)+(8mm,0)$);
+\draw[arr] ([yshift=-14mm]S6.east) -- ([yshift=-14mm]S6.east -| xF) -- (xF |- S9.east)
+  -- (S9.east) node[midway, above, lab] {$\delta^F_k$};
+\draw[arr] (S8) -- (S9) node[midway, right, lab] {$x^F_k,\ y^F_k$};
+\draw[arr] (S9) -- (S10) node[midway, right, lab]
+  {$x^E_k,\ y^E_k,\ \delta^{EG}_k,\ \delta^F_k,\ c_{q,k},\ z_{2,q,k},\ z_{3,q,k}$};
+\draw[arr] (S10) -- (prev) node[midway, above, lab] {$k \to k+1$};
+\coordinate (xL) at ($(S1.west)+(-8mm,0)$); % left margin, outside every box
+\draw[arr] (prev.west) -- (prev.west -| xL) -- (xL |- S1.west)
+  node[pos=0.5, sloped, above, lab] {$n_{L,k-1},\ n_{R,k-1},\ t_{k-1},\ \Gamma(t_{k-1}),\ x^E_{k-1},\ y^E_{k-1},\ \delta^{EG}_{k-1},\ \delta^F_{k-1},\ c_{q,k-1}$}
+  -- (S1.west);
+
+% ------------------------------------------------------------------ checks and parameters
+\node[anchor=north west, align=left, font=\footnotesize, text width=78mm] (checks)
+  at ($(htc.north east)+(12mm,0)$) {%
+  \textbf{Parameters in \texttt{mads.ini} \texttt{[async\_fusion]}} (current values)\\[2pt]
+  \renewcommand{\arraystretch}{1.05}%
+  \begin{tabular}{@{}l l l@{}}
+   \ini{wheel\_radius} & $r$ & 0.088 m\\
+   \ini{wheel\_base} & $b$ & 0.88 m\\
+   \ini{ticks\_per\_rev} & $N$ & 4096\\
+   \ini{imu.sigma\_gyro} & $\sigma_G$ & 0.01 rad/s\\
+   \ini{imu.bias} & $b_G$ & 0 rad/s\\
+   \ini{imu.max\_age} & $a_{\max}$ & 0.1 s\\
+   \ini{xi\_straight} & $\xi_S$ & 0.25\\
+   \ini{xi\_turn} & $\xi_T$ & 4\\
+   \ini{rho\_function} & $f_\rho$ & \texttt{"gauss"}\\
+   \ini{rho\_speed\_ref} & $v_{\text{ref}}$ & 0.125 m/s\\
+   \ini{fc\_delta} & $f_{c,\delta}$ & 0.03 Hz\\
+   \ini{fc\_p} & $f_{c,p}$ & 0.01 Hz\\
+   \ini{htc.timeout} & $\tau_{\text{to}}$ & 0.25 s\\
+   \ini{htc.gate\_yaw} & $g_\delta$ & 0.15 rad\\
+   \ini{htc.gate\_pos} & $g_p$ & 0.15 m\\
+   \ini{htc.gate\_pos\_rate} & $\dot g_p$ & 0.05 m/s\\
+   \ini{htc.gate\_resync} & $T_{\text{rs}}$ & 2 s\\
+   \ini{htc.init\_samples} & $N_{\text{init}}$ & 3\\
+   \ini{htc.coast\_order} & $m$ & 0\\
+  \end{tabular}\\[6pt]
+  \textbf{Hardcoded in the source}\\[2pt]
+  \begin{tabular}{@{}l l l@{}}
+   \hc{$\varepsilon = 10^{-9}$ m} & avoids $0/0$ in $\mu_k$ & .hpp\\
+   \hc{1 s} & buffer span (B2, steps 5, 7) & .hpp\\
+   \hc{3} & $3\sigma_G T$ in the yaw gate & .hpp\\
+   \hc{$(2, 2, 1)$} & Butterworth coefficients & .hpp\\
+   \hc{$\omega_c h \le 0.05$} & RK4 sub-step & .hpp\\
+   \hc{0.5} & min.\ $\sqrt{R_{00}^2 + R_{10}^2}$ (tilt) & .hpp\\
+   \hc{1 s} & $|\Delta t_k| >$: time jump, reset & .cpp\\
+   \hc{1024 ticks} & $|\Delta n| >$: encoder jump, reset & .cpp\\
+   \hc{86\,400 s}, \hc{43\,200 s} & midnight wrap of $t$ & .cpp\\
+  \end{tabular}\\[6pt]
+  \textbf{Checks on each driver message} (in \texttt{process}, before step 1)\\[1pt]
+  $t$ = seconds since midnight of \texttt{timestamp.\$date}; \ $\Delta t_k < -\hc{43\,200}$ s: $\Delta t_k \mathrel{+}= \hc{86\,400}$ s\\
+  first driver: reference $t$, $n_L$, $n_R$ taken, pose $= 0$, nothing published (\texttt{retry})\\
+  $|\Delta t_k| > \hc{1}$ s (bag restarted): \textbf{reset}, \texttt{error} event\\
+  $|\Delta n_{L,k}|$ or $|\Delta n_{R,k}| > \hc{1024}$: \textbf{reset}, \texttt{error} event\\
+  $-\hc{1} \le \Delta t_k \le 0$: \texttt{error} event, step skipped (no reset)\\
+  reset: $x^E = y^E = \delta^{EG} = 0$, buffer emptied, correction off (new $N_{\text{init}}$)};
+
+% legend
+\node[anchor=north west, align=left, font=\footnotesize] (leg) at ($(checks.south west)+(0,-4mm)$) {%
+  \ini{key} \ \texttt{mads.ini} parameter \qquad \hc{value} \ hardcoded\\[3pt]
+  \tikz\node[draw=encD,fill=encF,dashed,minimum width=6mm,minimum height=3mm]{}; Encoder processing\\[2pt]
+  \tikz\node[draw=gyrD,fill=gyrF,dashed,minimum width=6mm,minimum height=3mm]{}; Gyro processing\\[2pt]
+  \tikz\node[draw=htcD,fill=htcF,dashed,minimum width=6mm,minimum height=3mm]{}; HTC processing\\[2pt]
+  \tikz\node[draw=manD,fill=manF,dashed,minimum width=6mm,minimum height=3mm]{}; Maneuver weighting\\[2pt]
+  \tikz\node[draw=attD,fill=attF,dashed,minimum width=6mm,minimum height=3mm]{}; Attitude estimation\\[2pt]
+  \tikz\node[draw=posD,fill=posF,dashed,minimum width=6mm,minimum height=3mm]{}; Position / correction\\[2pt]
+  \tikz\node[draw=updD,fill=updF,dashed,minimum width=6mm,minimum height=3mm]{}; State update};
+
+% notation: every symbol of the outline (borderless table)
+\node[anchor=north west, align=left, font=\footnotesize, text width=112mm] (nota) at ($(leg.south west)+(0,-6mm)$) {%
+  \textbf{Notation}\\[2pt]
+  \renewcommand{\arraystretch}{1.12}%
+  \newcommand{\grp}[1]{\multicolumn{2}{@{}l}{\textit{#1}}\\}%
+  \begin{tabular}{@{}>{$}l<{$} p{80mm}@{}}
+  \grp{Superscripts (course notation)}
+  {}^E & from the wheel encoders (odometry)\\
+  {}^G & from the gyroscope\\
+  {}^{EG} & encoder--gyro fusion (step 4)\\
+  {}^H & from the HTC Vive\\
+  {}^F & fused (complementary filter output)\\
+  {}^{LP},\ {}^{HP} & low-pass, high-pass\\
+  \grp{Indices and times}
+  k & driver step (one per \texttt{driver} message)\\
+  j & IMU sample index\\
+  i & buffer point index\\
+  t_k,\ t_{k-1} & time of driver $k$, of the previous driver [s]\\
+  \Delta t_k & $t_k - t_{k-1}$, real step length [s]\\
+  t_j & time of IMU sample $j$ [s]\\
+  t_H,\ t_{H,\text{prev}} & time of the HTC sample, of the previous one [s]\\
+  t_{\text{acc}} & time $t_H$ of the last accepted HTC sample [s]\\
+  T & $t_H - t_{\text{acc}}$, time since the last accepted sample [s]\\
+  \grp{Encoders (step 1)}
+  n_{L,k},\ n_{R,k} & cumulative ticks, left / right wheel\\
+  \Delta n_{L,k},\ \Delta n_{R,k} & ticks in step $k$\\
+  \Delta s_{L,k},\ \Delta s_{R,k} & wheel displacements in step $k$ [m]\\
+  \Delta s^E_k & displacement of the wheel midpoint [m]\\
+  \Delta\delta^E_k & heading increment from the encoders [rad]\\
+  r,\ b,\ N & wheel radius [m], wheel base [m], ticks per revolution\\
+  \grp{Gyroscope (A, step 2)}
+  \omega_{G,j} & yaw rate of IMU sample $j$ (\texttt{gyro}) [rad/s]\\
+  \Gamma_j,\ \Gamma(t) & cumulative gyro angle, at sample $j$ / at time $t$ [rad]\\
+  \Delta\delta^G_k & heading increment from the gyro, bias removed [rad]\\
+  b_G & gyro bias [rad/s]\\
+  a_{\max} & max.\ distance of a gyro sample from $t_k$ [s]\\
+  \sigma_G & gyro uncertainty, used by the yaw gate [rad/s]\\
+  \grp{Maneuver weights (step 3)}
+  \mu_k & maneuver index: 0 straight, 1 turning on the spot\\
+  v_k & mean wheel speed [m/s]\\
+  v_{\text{ref}} & reference speed of $f_\rho$ [m/s]\\
+  \rho_k = f_\rho(v_k/v_{\text{ref}}) & motion index: 0 standing, $\to 1$ moving\\
+  \xi_{R,k} & $\sigma_E / \sigma_G$ ratio of the step ($\sigma_E$: encoder heading uncertainty)\\
+  \xi_S,\ \xi_T & $\xi_R$ going straight / turning on the spot\\
+  w_E,\ w_G & weights of encoders and gyro, $w_E + w_G = 1$\\
+  \varepsilon & small constant, avoids $0/0$ [m]\\
+  \grp{Attitude and position}
+  \Delta\delta^{EG}_k,\ \delta^{EG}_k & fused heading increment, relative heading [rad]\\
+  \delta^F_k,\ \Delta\delta^F_k & fused heading, its increment in step $k$ [rad]\\
+  \bar\delta^F_k & mean fused heading over step $k$ [rad]\\
+  x^E_k,\ y^E_k & encoder position (integrated with $\bar\delta^F_k$) [m]\\
+  x^F_k,\ y^F_k & fused position [m]\\
+  \grp{HTC (B1--B3)}
+  x^H,\ y^H & position of \texttt{Htracker} (wheel midpoint), arena frame [m]\\
+  R^H,\ R^H_{00},\ R^H_{10} & rotation matrix of \texttt{Htracker}, its elements\\
+  \delta^H_{\text{raw}},\ \delta^H & HTC yaw in $(-\pi,\pi]$, unwrapped yaw [rad]\\
+  \operatorname{wrap}_\pi(a) & $a$ brought into $(-\pi,\pi]$: $\operatorname{atan2}(\sin a, \cos a)$\\
+  \tau_{\text{to}} & HTC timeout [s]\\
+  q & one of the three channels $\delta,\ x,\ y$\\
+  d_q & innovation: HTC minus encoder--gyro estimate at $t_H$\\
+  \bar d_q & last accepted innovation (held by the filter)\\
+  g_\delta,\ g_p & fixed part of the yaw [rad] / position [m] gate\\
+  \dot g_p & growth rate of the position gate [m/s]\\
+  T_{\text{rs}} & rejected for longer than this: resync [s]\\
+  N_{\text{init}} & consistent samples needed to start the correction\\
+  (t_i, x^E_i, y^E_i, \delta^{EG}_i) & buffer point (last 1 s of driver steps)\\
+  \grp{Complementary filters (steps 6, 8, 9)}
+  c_q & correction: $q^F - q^E$ (for $\delta$: $\delta^F - \delta^{EG}$)\\
+  z_{2,q},\ z_{3,q} & internal states of the low-pass filter (drift rate, its derivative)\\
+  e & $\bar d_q - c_q$, error driving the filter\\
+  \dot c_q,\ \dot z_{2,q},\ \dot z_{3,q} & time derivatives\\
+  k_1,\ k_2,\ k_3 & filter gains ($2\omega_c,\ 2\omega_c^2,\ \omega_c^3$)\\
+  f_{c,\delta},\ f_{c,p} & cutoff frequency, attitude / position [Hz]\\
+  \omega_c & $2\pi f_c$, cutoff angular frequency [rad/s]\\
+  s & Laplace variable\\
+  H^{LP}(s),\ H^{HP}(s) & 3rd-order Butterworth low-pass, $H^{HP} = 1 - H^{LP}$\\
+  h & RK4 sub-step [s]\\
+  m & coast order when the HTC is lost (0, 1, 2)\\
+  \end{tabular}};
+
+\end{tikzpicture}
+\end{document}
