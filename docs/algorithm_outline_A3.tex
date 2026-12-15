@@ -1,0 +1,13 @@
+% A3 print version of algorithm_outline.pdf: the vector page scaled to fit an A3 sheet
+% (portrait, 10 mm margins). Build algorithm_outline.pdf first, then
+%   pdflatex algorithm_outline_A3.tex
+\documentclass{article}
+\usepackage[a3paper,margin=10mm]{geometry}
+\usepackage{graphicx}
+\pagestyle{empty}
+\begin{document}
+\centering
+\vspace*{\fill}
+\includegraphics[width=\textwidth,height=\textheight,keepaspectratio]{algorithm_outline.pdf}
+\vspace*{\fill}
+\end{document}
