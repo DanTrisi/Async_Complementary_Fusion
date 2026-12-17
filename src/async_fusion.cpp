@@ -47,7 +47,7 @@ static constexpr std::int64_t kMaxTicksStep = 1024;
 // Lever arm used on the robot to compute Htracker from Htracker_raw [m], tracker frame
 // (constant to 1e-7 m over test_3.bag). Default of htc.lever_arm: with it and
 // htc.yaw_offset = 0 the plugin reproduces Htracker. The 2026-12 calibration
-// (Parameters Calibration/ in the project) measured [0.5285, 0.3960] and 0.1166 rad.
+// (Robot Parameters Calibration/ in the project) measured [0.5285, 0.3960] and 0.1166 rad.
 static constexpr double kLeverArmRobot[2] = {0.670, 0.31742};
 
 //   _____                 _   _

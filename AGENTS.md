@@ -92,7 +92,7 @@ v = (|Δs_R| + |Δs_L|)/(2Δt) (absolute values: ρ stays > 0 spinning on the sp
 (ω_m − b_G)/k_G between the two driver instants, interpolated on the IMU sample times.
 
 The calibrated values (wheel radius and base, gyro bias and scale, HTC lever arm and
-yaw offset) come from `Parameters Calibration/calibration_report.pdf` in the project
+yaw offset) come from `Robot Parameters Calibration/calibration_report.pdf` in the project
 repo (RPA_De_Cecco_MADS_Project), made with its `scripts/calibrate_odometry.py` from
 three bags (straight, spin on the spot, circle) against the HTC.
 
