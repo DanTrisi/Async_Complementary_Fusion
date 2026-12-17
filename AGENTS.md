@@ -32,6 +32,8 @@ provisional position at t_k (heading with c_{δ,k−1}, < 1 µm off); its positi
 innovation is then recomputed on the final x^E_k, y^E_k. Flowchart with every
 formula and parameter: `docs/algorithm_outline.pdf` (source `docs/algorithm_outline.tex`,
 build with `pdflatex algorithm_outline.tex`).
+Why event-driven: `docs/sampling_jitter.png` (made by `docs/plot_sampling.py` from a
+JSONL replay of test_3.bag), shown and explained in README.md.
 HTC branch (step 6): the chain of the last 1 s is buffered and the innovation
 HTC − chain is taken at the HTC sample's own time (latency-proof); an outlier gate
 compares each innovation with the last accepted one; with no accepted sample for
@@ -59,11 +61,12 @@ returns `critical`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `wheel_radius` | number | required | wheel radius [m] (0.088) |
-| `wheel_base` | number | required | distance between the wheels [m] (0.88) |
+| `wheel_radius` | number | required | wheel radius [m] (nominal 0.088; calibrated 2026-12: 0.0886) |
+| `wheel_base` | number | required | distance between the wheels [m] (nominal 0.88; calibrated, effective: 0.8999) |
 | `ticks_per_rev` | number | 4096 | number of encoder ticks per revolution [ticks/rev] (4096) |
 | `imu.sigma_gyro` | number | required | gyro noise std dev [rad/s] (0.01); `imu = { sigma_gyro = 0.01 }` in the INI. Sets how fast the yaw gate widens (3σ·T); ξ is set by `xi_straight`/`xi_turn`, since the slides leave f_ξ free |
-| `imu.bias` | number, any sign | 0 | gyro zero-rate bias b_G [rad/s], subtracted from every sample (≈ 4e-4 at rest on test_3) |
+| `imu.bias` | number, any sign | 0 | gyro zero-rate bias b_G [rad/s], subtracted from every sample (≈ 4e-4 at rest on test_3, −0.0424 in the 2026-12 session: it changes between sessions) |
+| `imu.scale` | number | 1 | gyro scale k_G: ω_m = k_G·ω + b_G, so Δδ^G = (∫ω_m − b_G·Δt)/k_G (1.0297 in the 2026-12 calibration) |
 | `imu.max_age` | number | 0.1 | [s] a gyro sample farther than this from the driver instant is lost: that step uses the encoders only; a gap or jump larger than this between IMU samples restarts the gyro integral |
 | `xi_straight` | number ≥ 0 | 0.25 | ξ_R = σ_E/σ_G on a straight path (μ = 0): encoders weigh 94 % |
 | `xi_turn` | number ≥ 0 | 4 | ξ_R turning on the spot (μ = 1): gyro weighs 94 % |
@@ -76,6 +79,8 @@ returns `critical`.
 | `htc.gate_resync` | number | 2 | [s] after rejecting for this long, the next sample is accepted anyway (the chain is the one more likely wrong) |
 | `htc.init_samples` | integer ≥ 1 | 3 | consecutive samples within the gate needed before the correction starts (the pose jumps onto the HTC) |
 | `htc.coast_order` | 0, 1, 2 | 0 | HTC lost: 0 holds c; 1 extrapolates it with the learnt drift rate z2; 2 also with z3 |
+| `htc.lever_arm` | [d_x, d_y] | [0.670, 0.31742] | [m] tracker position from the wheel midpoint, in the tracker frame. The HTC sample is read from `Htracker_raw` (the tracker) and moved to the midpoint: p = p_raw − R·[d_x, d_y, 0]. The default is the lever arm the robot uses for `Htracker`, so it reproduces `Htracker` (to 1e-7 m on test_3). The 2026-12 calibration found it wrong: [0.5285, 0.3960] |
+| `htc.yaw_offset` | number, \|·\| ≤ π | 0 | [rad] mounting yaw α of the tracker: robot heading = tracker yaw + α (0.1166 = 6.68° in the 2026-12 calibration) |
 | `rho_speed_ref` | number | 0.05 | [m/s] v_ref of f_ρ: mean wheel speed v at which ρ = 0.76 (tanh) or 0.63 (gauss); ρ → 0 standing, so the gyro is ignored at rest. mads.ini: 0.125 with gauss (s₀ = 1 mm per 8 ms step) |
 | `rho_function` | string | "tanh" | f_ρ: `"tanh"` → ρ = tanh(v/v_ref), linear near 0; `"gauss"` → ρ = 1 − exp(−(v/v_ref)²), flat near 0, so the 1-tick quantisation (0.135 mm per step) gives ρ ≈ 0.02 instead of 0.33. mads.ini uses `"gauss"` |
 
@@ -84,7 +89,12 @@ Attitude fusion of one driver step: μ = |Δs_R − Δs_L| / (|Δs_R| + |Δs_L| 
 v = (|Δs_R| + |Δs_L|)/(2Δt) (absolute values: ρ stays > 0 spinning on the spot),
 ξ = ρ·(xi_straight + (xi_turn − xi_straight)·μ),
 Δδ^EG = Δδ^E/(1+ξ²) + ξ²·Δδ^G/(1+ξ²). Δδ^G is the trapezoidal integral of
-(ω − b_G) between the two driver instants, interpolated on the IMU sample times.
+(ω_m − b_G)/k_G between the two driver instants, interpolated on the IMU sample times.
+
+The calibrated values (wheel radius and base, gyro bias and scale, HTC lever arm and
+yaw offset) come from `Parameters Calibration/calibration_report.pdf` in the project
+repo (RPA_De_Cecco_MADS_Project), made with its `scripts/calibrate_odometry.py` from
+three bags (straight, spin on the spot, circle) against the HTC.
 
 Also set in `[async_fusion]`: `sub_topic = ["driver", "calibrated_imu", "htc"]`,
 `pub_topic = "ego_state_1"`. No `period` (free run). The `htc` keys go in one
@@ -123,7 +133,7 @@ correction starts.
 | `attitude.d_delta_E`, `.d_delta_G`, `.d_delta_EG` | number | rad | encoder, gyro (bias removed, 0 without gyro) and fused heading change of the last step; `pose.yaw` integrates `d_delta_EG` |
 | `attitude.mu`, `.rho`, `.xi`, `.w_gyro` | number | — | maneuver index, motion index, ξ_R and gyro weight ξ²/(1+ξ²) of the last step |
 | `attitude.gyro_ok` | bool | — | a valid gyro increment was used in the last step |
-| `htc.x`, `htc.y` | number | m | last received HTC sample, `Htracker` (wheel midpoint), arena frame. Absent until the first sample |
+| `htc.x`, `htc.y` | number | m | last received HTC sample: wheel midpoint computed from `Htracker_raw` with `htc.lever_arm`, arena frame. Absent until the first sample |
 | `htc.yaw` | number | rad | its yaw atan2(R10, R00), **unwrapped** (continuous across ±π); never `attitude[2]` |
 | `htc.age` | number | s | this driver's time minus the time of the last **accepted** sample |
 | `htc.stale` | bool | — | age > `htc.timeout`: the correction is coasting |
