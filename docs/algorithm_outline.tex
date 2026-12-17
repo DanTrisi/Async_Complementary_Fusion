@@ -61,7 +61,7 @@
 \node[sensor=gyr] (gyr) at (14.5,0)
   {\textbf{Gyroscope} (\texttt{calibrated\_imu}, $\sim$50 Hz)\\ $\omega_{G,j}$ at $t_j$ \ \ \textit{asynchronous}};
 \node[sensor=htc] (htc) at (26.5,0)
-  {\textbf{HTC Vive} (\texttt{htc}, $\sim$10 Hz)\\ $x^H,\ y^H,\ R^H$ at $t_H$ \ \ \textit{asynchronous}};
+  {\textbf{HTC Vive} (\texttt{htc}, $\sim$10 Hz)\\ $x^H_{\text{raw}},\ y^H_{\text{raw}},\ R^H$ at $t_H$ \ \ \textit{asynchronous}};
 
 % ------------------------------------------------------------------ A. gyro accumulator (on IMU)
 \node[step=gyr, below=of gyr] (A)
@@ -73,15 +73,19 @@
 
 % ------------------------------------------------------------------ B. HTC (on HTC)
 \node[step=htc, below=of htc] (B1)
-  {\ttl{B1. On HTC message: yaw and unwrap}
-   $\delta^H_{\text{raw}} = \operatorname{atan2}(R^H_{10},\, R^H_{00})$ \quad (never \texttt{attitude[2]})\\[3pt]
+  {\ttl{B1. On HTC message: midpoint, yaw, unwrap}
+   \footnotesize tracker pose from \texttt{Htracker\_raw} (\texttt{Htracker} not used)\normalsize\\[2pt]
+   $x^H = x^H_{\text{raw}} - (R^H_{00}\, d_x + R^H_{01}\, d_y)$\\[2pt]
+   $y^H = y^H_{\text{raw}} - (R^H_{10}\, d_x + R^H_{11}\, d_y)$\\[3pt]
+   $\delta^H_{\text{raw}} = \operatorname{wrap}_\pi\!\big(\operatorname{atan2}(R^H_{10},\, R^H_{00}) + \alpha\big)$\\
+   \footnotesize (never \texttt{attitude[2]})\normalsize\\[3pt]
    $\delta^H \leftarrow \delta^H + \operatorname{wrap}_{\pi}\!\big(\delta^H_{\text{raw}} - \delta^H_{\text{raw,prev}}\big)$\\[3pt]
    \footnotesize reject if $\sqrt{(R^H_{00})^2 + (R^H_{10})^2} < \hc{0.5}$ (tracker $x$ axis within $30^\circ$ of vertical);\\
    reject if $-\tau_{\text{to}} \le t_H - t_{H,\text{prev}} \le 0$ (duplicate / out of order);\\
    accept if $t_H < t_{H,\text{prev}} - \tau_{\text{to}}$ (time jump, e.g.\ bag restarted):\\
    unwrap continues (same arena frame);\\
    the matching driver jump resets the chain
-   \prm{$\tau_{\text{to}}$ = \ini{htc.timeout}, \ \ \hc{0.5}: hardcoded}};
+   \prm{$[d_x, d_y]$ = \ini{htc.lever\_arm}, \ $\alpha$ = \ini{htc.yaw\_offset}, \ $\tau_{\text{to}}$ = \ini{htc.timeout}, \ \ \hc{0.5}: hardcoded}};
 \node[step=htc, below=of B1] (B2)
   {\ttl{B2. Innovation at the HTC time (latency-proof)}
    encoder--gyro estimate at $t_H$, linearly interpolated in the 1 s buffer:
@@ -126,10 +130,10 @@
   {\ttl{2. Gyro increment over $[t_{k-1},\, t_k]$}
    $\Gamma(t_k)$: trapezoid on $\omega$ interpolated between samples,\\
    or $\Gamma_j + \omega_{G,j}(t_k - t_j)$ after the last one (ZOH)\\[4pt]
-   $\Delta\delta^G_k = \Gamma(t_k) - \Gamma(t_{k-1}) - b_G\,\Delta t_k$\\[3pt]
+   $\Delta\delta^G_k = \big(\Gamma(t_k) - \Gamma(t_{k-1}) - b_G\,\Delta t_k\big) / k_G$\\[3pt]
    \footnotesize gyro lost if the nearest sample is farther than $a_{\max}$ from $t_k$,\\
    or if $\Gamma(t_{k-1})$ was not available (previous step lost, or gyro restarted)
-   \prm{$b_G$ = \ini{imu.bias}, \ $a_{\max}$ = \ini{imu.max\_age}}};
+   \prm{$b_G$ = \ini{imu.bias}, \ $k_G$ = \ini{imu.scale}, \ $a_{\max}$ = \ini{imu.max\_age}}};
 
 % ------------------------------------------------------------------ 3. weights
 \node[step=man, below=11mm of S2, xshift=3mm] (S3)
@@ -277,7 +281,7 @@
 \draw[arr] (enc) -- (S1) node[midway, right, lab] {$n_{L,k},\ n_{R,k},\ t_k$};
 \draw[arr] (gyr) -- (A) node[midway, right, lab] {$\omega_{G,j},\ t_j$};
 \draw[arr] (A) -- (S2) node[midway, right, lab] {$(t,\ \omega_G,\ \Gamma)_{j-1},\ (t,\ \omega_G,\ \Gamma)_{j}$};
-\draw[arr] (htc) -- (B1) node[midway, right, lab] {$x^H,\ y^H,\ R^H,\ t_H$};
+\draw[arr] (htc) -- (B1) node[midway, right, lab] {$x^H_{\text{raw}},\ y^H_{\text{raw}},\ R^H,\ t_H$};
 \draw[arr] (B1) -- (B2) node[midway, right, lab] {$x^H,\ y^H,\ \delta^H,\ t_H$};
 \draw[arr] (B2) -- (B3) node[midway, right, lab] {$d_\delta,\ d_x,\ d_y,\ t_H$};
 % 1 -> 3: wheel displacements; 1 -> 4: encoder attitude increment
@@ -328,11 +332,12 @@
   \textbf{Parameters in \texttt{mads.ini} \texttt{[async\_fusion]}} (current values)\\[2pt]
   \renewcommand{\arraystretch}{1.05}%
   \begin{tabular}{@{}l l l@{}}
-   \ini{wheel\_radius} & $r$ & 0.088 m\\
-   \ini{wheel\_base} & $b$ & 0.88 m\\
+   \ini{wheel\_radius} & $r$ & 0.0886 m\\
+   \ini{wheel\_base} & $b$ & 0.8999 m\\
    \ini{ticks\_per\_rev} & $N$ & 4096\\
    \ini{imu.sigma\_gyro} & $\sigma_G$ & 0.01 rad/s\\
-   \ini{imu.bias} & $b_G$ & 0 rad/s\\
+   \ini{imu.bias} & $b_G$ & $-0.0424$ rad/s\\
+   \ini{imu.scale} & $k_G$ & 1.0297\\
    \ini{imu.max\_age} & $a_{\max}$ & 0.1 s\\
    \ini{xi\_straight} & $\xi_S$ & 0.25\\
    \ini{xi\_turn} & $\xi_T$ & 4\\
@@ -347,7 +352,10 @@
    \ini{htc.gate\_resync} & $T_{\text{rs}}$ & 2 s\\
    \ini{htc.init\_samples} & $N_{\text{init}}$ & 3\\
    \ini{htc.coast\_order} & $m$ & 0\\
-  \end{tabular}\\[6pt]
+   \ini{htc.lever\_arm} & $d_x, d_y$ & 0.5285, 0.3960 m\\
+   \ini{htc.yaw\_offset} & $\alpha$ & 0.1166 rad\\
+  \end{tabular}\\[2pt]
+  {\scriptsize $r, b, b_G, k_G, d, \alpha$: calibrated against the HTC, Dec.\ 2026}\\[6pt]
   \textbf{Hardcoded in the source}\\[2pt]
   \begin{tabular}{@{}l l l@{}}
    \hc{$\varepsilon = 10^{-9}$ m} & avoids $0/0$ in $\mu_k$ & .hpp\\
@@ -412,8 +420,8 @@
   \grp{Gyroscope (A, step 2)}
   \omega_{G,j} & yaw rate of IMU sample $j$ (\texttt{gyro}) [rad/s]\\
   \Gamma_j,\ \Gamma(t) & cumulative gyro angle, at sample $j$ / at time $t$ [rad]\\
-  \Delta\delta^G_k & heading increment from the gyro, bias removed [rad]\\
-  b_G & gyro bias [rad/s]\\
+  \Delta\delta^G_k & heading increment from the gyro, bias and scale removed [rad]\\
+  b_G,\ k_G & gyro bias [rad/s] and scale: $\omega_G = k_G\,\omega + b_G$\\
   a_{\max} & max.\ distance of a gyro sample from $t_k$ [s]\\
   \sigma_G & gyro uncertainty, used by the yaw gate [rad/s]\\
   \grp{Maneuver weights (step 3)}
@@ -432,8 +440,10 @@
   x^E_k,\ y^E_k & encoder position (integrated with $\bar\delta^F_k$) [m]\\
   x^F_k,\ y^F_k & fused position [m]\\
   \grp{HTC (B1--B3)}
-  x^H,\ y^H & position of \texttt{Htracker} (wheel midpoint), arena frame [m]\\
-  R^H,\ R^H_{00},\ R^H_{10} & rotation matrix of \texttt{Htracker}, its elements\\
+  x^H_{\text{raw}},\ y^H_{\text{raw}},\ R^H & position, rotation of the tracker (\texttt{Htracker\_raw}), arena frame\\
+  d_x,\ d_y & tracker position from the wheel midpoint, tracker frame [m]\\
+  \alpha & mounting yaw: robot heading $-$ tracker yaw [rad]\\
+  x^H,\ y^H & wheel midpoint from the HTC, arena frame [m]\\
   \delta^H_{\text{raw}},\ \delta^H & HTC yaw in $(-\pi,\pi]$, unwrapped yaw [rad]\\
   \operatorname{wrap}_\pi(a) & $a$ brought into $(-\pi,\pi]$: $\operatorname{atan2}(\sin a, \cos a)$\\
   \tau_{\text{to}} & HTC timeout [s]\\
