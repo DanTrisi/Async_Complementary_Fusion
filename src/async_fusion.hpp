@@ -58,6 +58,10 @@ struct Parameters {
     int coast_order = 0;         // HTC lost: 0 hold c, 1 extrapolate with z2, 2 with z2 and z3.
                                  // 0 by default: on test_3 z2 learns the slow HTC wander, and
                                  // extrapolating it for 5 s is 4x worse than holding c
+    double gyro_scale = 1.0;     // k_G: the gyro reads omega_m = k_G omega + b_G, so the
+                                 //      increment is divided by it (1.030 in the 2026-12
+                                 //      calibration). Last member: the aggregate
+                                 //      initialisation Parameters{r, b, N, ...} is positional
 };
 
 // Low-pass branch of the 3rd-order Butterworth complementary pair, in state variables.
@@ -279,12 +283,13 @@ public:
         st.d_delta_E = _d_delta;
 
         // 2. gyro increment over (previous driver, this driver] (slide 21):
-        //    integral of (omega - b_G) between the two driver instants
+        //    integral of (omega_m - b_G) / k_G between the two driver instants
         double g_now = 0;
         bool const gyro_now = gyro_angle_at(time, g_now);
         if (gyro_now && _g_ref_ok) {
             st.gyro_ok = true;
-            st.d_delta_G = (g_now - _g_ref) - _param.gyro_bias * (time - _g_ref_t);
+            st.d_delta_G =
+                ((g_now - _g_ref) - _param.gyro_bias * (time - _g_ref_t)) / _param.gyro_scale;
         }
 
         // 3. continuous maneuver index (slide 22), smooth functions (slide 26 note)

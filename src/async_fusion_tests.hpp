@@ -38,14 +38,22 @@ json imu(json m, double gyro = 0.0) {
     m["gyro"] = gyro;
     return m;
 }
-// htc message: m plus Htracker at (x, y) with R = Rz(yaw) * Ry(pitch), as the tracker
-// sends it (attitude[2] deliberately wrong, so a test fails if it is ever used)
+// htc message: m plus a wheel midpoint at (x, y) with R = Rz(yaw) * Ry(pitch), as the
+// robot sends it: Htracker = the midpoint, Htracker_raw = the tracker, at the robot's
+// lever arm kLeverArmRobot from it (attitude[2] deliberately wrong, so a test fails if
+// it is ever used). The plugin reads Htracker_raw: with the default htc.lever_arm it
+// must find (x, y) again.
 json htcm(json m, double x = 0, double y = 0, double yaw = 0, double pitch = 0) {
     double const cz = std::cos(yaw), sz = std::sin(yaw), cy = std::cos(pitch), sy = std::sin(pitch);
-    json R = {{cz * cy, -sz, cz * sy}, {sz * cy, cz, sz * sy}, {-sy, 0, cy}};
-    json pose = {{"R", R}, {"position", {x, y, -0.45}}, {"attitude", {0, pitch, yaw + kPi}}};
-    m["Htracker"] = {{"pose", pose}};
-    m["Htracker_raw"] = {{"pose", pose}}; // not used: same here, offset on the walker
+    double const R[3][3] = {{cz * cy, -sz, cz * sy}, {sz * cy, cz, sz * sy}, {-sy, 0, cy}};
+    json Rj = {{R[0][0], R[0][1], R[0][2]}, {R[1][0], R[1][1], R[1][2]}, {R[2][0], R[2][1], R[2][2]}};
+    double const dx = kLeverArmRobot[0], dy = kLeverArmRobot[1], z = -0.45;
+    json mid = {{"R", Rj}, {"position", {x, y, z}}, {"attitude", {0, pitch, yaw + kPi}}};
+    json raw = mid;
+    raw["position"] = {x + R[0][0] * dx + R[0][1] * dy, y + R[1][0] * dx + R[1][1] * dy,
+                       z + R[2][0] * dx + R[2][1] * dy};
+    m["Htracker"] = {{"pose", mid}};
+    m["Htracker_raw"] = {{"pose", raw}};
     m["n_lighthouses"] = 4;
     return m;
 }
@@ -694,16 +702,20 @@ void test_htc_in_plugin() {
         check(g.process(out) == rt::success && !out.contains("htc"),
               "htc msg: no HTC yet -> no 'htc' in the output");
 
-        check(g.load_data(msg(0.010), "htc") == rt::error && error_has(g, "Htracker"),
-              "htc msg: without Htracker -> error");
+        check(g.load_data(msg(0.010), "htc") == rt::error && error_has(g, "Htracker_raw"),
+              "htc msg: without Htracker_raw -> error");
         json m = htcm(msg(0.010));
-        m["Htracker"]["pose"]["R"] = {{1, 0}, {0, 1}};
+        m.erase("Htracker_raw");
+        check(g.load_data(m, "htc") == rt::error && error_has(g, "Htracker_raw"),
+              "htc msg: Htracker alone (robot's midpoint) is not enough -> error");
+        m = htcm(msg(0.010));
+        m["Htracker_raw"]["pose"]["R"] = {{1, 0}, {0, 1}};
         check(g.load_data(m, "htc") == rt::error, "htc msg: R is 2x2 -> error");
         m = htcm(msg(0.010));
-        m["Htracker"]["pose"]["R"][1][0] = "0.5";
+        m["Htracker_raw"]["pose"]["R"][1][0] = "0.5";
         check(g.load_data(m, "htc") == rt::error, "htc msg: R entry is a string -> error");
         m = htcm(msg(0.010));
-        m["Htracker"]["pose"].erase("position");
+        m["Htracker_raw"]["pose"].erase("position");
         check(g.load_data(m, "htc") == rt::error, "htc msg: no position -> error");
         check(g.load_data(htcm(msg(0.010), 0, 0, 0, 80 * deg), "htc") == rt::error &&
                   error_has(g, "vertical"),
@@ -724,6 +736,114 @@ void test_htc_in_plugin() {
               "htc msg: x, y of the last sample, yaw unwrapped to 181 deg (not attitude[2])");
         check(close_to(out["htc"].value("age", -1.0), 0.010, 1e-9),
               "htc msg: age = driver time - htc time = 0.010 s");
+    }
+}
+
+// 10b. HTC mounting (htc.lever_arm, htc.yaw_offset) and gyro scale (imu.scale)
+void test_htc_mounting() {
+    using rt = return_type;
+    json out;
+
+    // ---- 10b. HTC mounting and gyro scale -------------------------------------
+    {
+        double const deg = kPi / 180;
+        Async_fusionPlugin g;
+        g.set_params(good_params());
+        check(g.info()["htc.lever_arm [m] / yaw_offset [rad]"] == "[0.67, 0.31742] / 0" &&
+                  g.info()["imu.scale"] == "1",
+              "mounting: defaults = robot lever arm, no yaw offset, gyro scale 1");
+
+        // defaults: the midpoint from Htracker_raw is the robot's Htracker
+        g.load_data(drv(msg(0)), "driver");
+        g.process(out);
+        g.load_data(htcm(msg(0.010), 1.25, -0.75, 40 * deg, 8 * deg), "htc");
+        g.load_data(drv(msg(0.016)), "driver");
+        g.process(out);
+        check(close_to(out["htc"].value("x", 0.0), 1.25, 1e-12) &&
+                  close_to(out["htc"].value("y", 0.0), -0.75, 1e-12) &&
+                  close_to(out["htc"].value("yaw", 0.0), 40 * deg, 1e-12),
+              "mounting: default lever arm reproduces Htracker (tracker pitched 8 deg)");
+
+        // calibrated mounting: p_m = p_raw - R d, heading = tracker yaw + alpha
+        json p = good_params();
+        p["htc"]["lever_arm"] = {0.5, 0.4};
+        p["htc"]["yaw_offset"] = 0.1;
+        Async_fusionPlugin h;
+        h.set_params(p);
+        check(h.info()["htc.lever_arm [m] / yaw_offset [rad]"] == "[0.5, 0.4] / 0.1",
+              "mounting: lever_arm and yaw_offset read from the INI");
+        h.load_data(drv(msg(0)), "driver");
+        h.process(out);
+        json m = htcm(msg(0.010), 0, 0, 30 * deg);
+        m["Htracker_raw"]["pose"]["position"] = {2.0, 1.0, -0.4};
+        h.load_data(m, "htc");
+        h.load_data(drv(msg(0.016)), "driver");
+        h.process(out);
+        double const c = std::cos(30 * deg), s = std::sin(30 * deg);
+        check(close_to(out["htc"].value("x", 0.0), 2.0 - (c * 0.5 - s * 0.4), 1e-12) &&
+                  close_to(out["htc"].value("y", 0.0), 1.0 - (s * 0.5 + c * 0.4), 1e-12),
+              "mounting: midpoint = Htracker_raw - Rz(30 deg) [0.5, 0.4]");
+        check(close_to(out["htc"].value("yaw", 0.0), 30 * deg + 0.1, 1e-12),
+              "mounting: heading = tracker yaw + yaw_offset");
+
+        // yaw offset across +-pi: the heading wraps, the unwrapped yaw stays continuous
+        p["htc"]["yaw_offset"] = 0.2;
+        Async_fusionPlugin w;
+        w.set_params(p);
+        w.load_data(drv(msg(0)), "driver");
+        w.process(out); // reference
+        w.load_data(htcm(msg(0.010), 0, 0, 175 * deg), "htc");
+        w.load_data(htcm(msg(0.110), 0, 0, 176 * deg), "htc");
+        w.load_data(drv(msg(0.120)), "driver");
+        w.process(out);
+        double const yw = out.contains("htc") ? out["htc"].value("yaw", 0.0) : 0.0;
+        check(out.contains("htc") && close_to(std::cos(yw), std::cos(176 * deg + 0.2), 1e-12) &&
+                  close_to(std::sin(yw), std::sin(176 * deg + 0.2), 1e-12),
+              "mounting: tracker 176 deg + 0.2 rad wraps past pi, same direction");
+
+        // invalid configurations
+        auto bad = [&](json q, char const *key, std::string const &what) {
+            Async_fusionPlugin f;
+            f.set_params(q);
+            check(f.load_data(drv(msg(0)), "driver") == rt::critical && error_has(f, key),
+                  "mounting config: " + what + " -> critical");
+        };
+        p = good_params();
+        p["htc"]["lever_arm"] = {0.5};
+        bad(p, "htc.lever_arm", "lever_arm with 1 element");
+        p["htc"]["lever_arm"] = {0.5, "0.4"};
+        bad(p, "htc.lever_arm", "lever_arm element is a string");
+        p["htc"]["lever_arm"] = 0.5;
+        bad(p, "htc.lever_arm", "lever_arm is a number");
+        p = good_params();
+        p["htc"]["yaw_offset"] = 4.0;
+        bad(p, "htc.yaw_offset", "yaw_offset = 4 rad");
+        p = good_params();
+        p["imu"]["scale"] = 0;
+        bad(p, "imu.scale", "imu.scale = 0");
+        p = good_params();
+        p["htc"]["lever_arm"] = {0, 0};
+        Async_fusionPlugin z;
+        z.set_params(p);
+        check(z.load_data(drv(msg(0)), "driver") == rt::success,
+              "mounting config: lever_arm [0, 0] accepted (tracker at the midpoint)");
+    }
+    {
+        // gyro scale: omega_m = k omega + b  ->  d_delta_G = (integral - b dt) / k
+        json p = good_params();
+        p["imu"]["scale"] = 2.0;
+        p["imu"]["bias"] = 0.5;
+        Async_fusionPlugin g;
+        g.set_params(p);
+        g.load_data(imu(msg(0), 1.0), "calibrated_imu");
+        g.load_data(drv(msg(0.008)), "driver");
+        g.process(out); // reference
+        g.load_data(imu(msg(0.020), 1.0), "calibrated_imu");
+        g.load_data(drv(msg(0.016), 37000 - 10, 34000 + 10), "driver");
+        g.process(out);
+        check(out["attitude"].value("gyro_ok", false) &&
+                  close_to(out["attitude"].value("d_delta_G", -1.0), (1.0 - 0.5) * 0.008 / 2.0, 1e-9),
+              "gyro scale: 1 rad/s read, bias 0.5, scale 2 -> d_delta_G = 0.25 rad/s * 8 ms");
     }
 }
 
@@ -1185,6 +1305,7 @@ int run_all() {
     test_imu_in_plugin();
     test_htc_yaw();
     test_htc_in_plugin();
+    test_htc_mounting();
     test_lowpass3();
     test_complementary_filter();
     test_complementary_in_plugin();

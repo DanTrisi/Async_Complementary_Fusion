@@ -99,13 +99,13 @@
 \node[topic=htc] (htc) at ($(imu.north east)+(10mm,0)$) {%
   \ttl{\texttt{htc}}{HTC Vive tracker (ground truth), 10 Hz, 682 msgs}
   \begin{fields}{66mm}
-  \F{Htracker} & object & & & \textbf{wheel midpoint}, arena frame (HTC RF at the room centre). \textbf{Use this}\\
-  \I\F{Htracker.pose} & object & & & \\
+  \U{Htracker_raw} & object & & & the \textbf{tracker itself}, arena frame (HTC RF at the room centre). \textbf{Used by async\_fusion}\\
+  \I\F{Htracker_raw.pose} & object & & & \\
   \I\I\U{pose.position} & [x, y, z] & m & & \U{[0]}, \U{[1]}: $x^H$, $y^H$; z $\approx -0.45$ \q\\
-  \I\I\U{pose.R} & 3$\times$3 & & & rotation (rows); yaw $= \operatorname{atan2}(\U{R[1][0]}, \U{R[0][0]})$, then unwrap \ok\\
+  \I\I\U{pose.R} & 3$\times$3 & & & rotation (rows); yaw $= \operatorname{atan2}(\U{R[1][0]}, \U{R[0][0]})$, then unwrap \ok; \U{R[0..1][0..1]} move it to the wheel midpoint\\
   \I\I\F{pose.H} & 4$\times$4 & m & & \texttt{R} and \texttt{position} in one matrix\\
   \I\I\F{pose.attitude} & [3] & rad & & Euler angles \q: \textbf{do not use \texttt{[2]} as yaw} (off by up to $\pi$) \ok\\
-  \F{Htracker_raw} & object & & & the \textbf{tracker itself}: same \texttt{R}, position shifted by a rigid lever arm $\approx$ [0.67, 0.32, 0] m \ok\\
+  \F{Htracker} & object & & & \textbf{wheel midpoint} computed on the robot: same \texttt{R}, $p = p_{\text{raw}} - R\,[0.670, 0.317, 0]$ m \ok. That lever arm is wrong (Dec.\ 2026 calibration: [0.529, 0.396] m, and a 6.2$^\circ$ yaw offset): \textbf{not used}\\
   \F{n_lighthouses} & int & & 3 \dots 4 & base stations seen\\
   \F{LH0} \dots \F{LH3} & object & & 7 msgs only & lighthouse poses (\texttt{pose} as above), check \texttt{"LH0" in d}\\
   \grp{common (MADS)}
@@ -126,7 +126,7 @@
   {\footnotesize 8440 frames on test\_3; sample \texttt{messages/ego\_state\_1.json}}\\[4pt]
   \begin{fields}{90mm}
   \grp{estimate}
-  \F{pose} & object & & & \textbf{fused pose} (the output); arena frame like \texttt{Htracker}\\
+  \F{pose} & object & & & \textbf{fused pose} (the output) of the wheel midpoint, arena frame\\
   \I\F{pose.x}, \F{pose.y} & float & m & $-1.28 \dots 1.70$, $-1.74 \dots 0.78$ & $x^F$, $y^F$\\
   \I\F{pose.yaw} & float & rad & $-1.03 \dots 3.41$ & $\delta^F$, \textbf{not wrapped}\\
   \F{chain} & object & & & encoder--gyro dead reckoning, \textbf{from (0, 0)}\\
@@ -173,8 +173,8 @@
   node[midway, lab, right] {\U{gyro} $\to \omega_{G,j}$\\ \U{timestamp.$date} $\to t_j$};
 % htc -> async_fusion
 \draw[arr, htcD] (htc.south) |- (af.east)
-  node[pos=0.75, lab, above] {\U{Htracker.pose.position[0..1]} $\to x^H, y^H$\\
-                             \U{Htracker.pose.R[0][0]}, \U{R[1][0]} $\to \delta^H$\\
+  node[pos=0.75, lab, above] {\U{Htracker_raw.pose.position[0..1]}, \U{R} $\to x^H, y^H$ (\texttt{htc.lever\_arm})\\
+                             \U{R[0][0]}, \U{R[1][0]} $\to \delta^H$ (+ \texttt{htc.yaw\_offset})\\
                              \U{timestamp.$date} $\to t_H$};
 % async_fusion -> ego_state_1
 \draw[arr, fusD] (af.south) -- (out.north) node[midway, lab, right] {publish \texttt{ego\_state\_1} (one per \texttt{driver})};

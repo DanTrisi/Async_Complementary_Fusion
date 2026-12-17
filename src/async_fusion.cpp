@@ -44,6 +44,11 @@ static constexpr double kMaxGap = 1.0; // [s] larger |dt| between drivers = time
 // [ticks] larger |increment| in one driver step = counter reset or corrupted data
 // (1/4 wheel turn in ~8 ms, about 17 m/s)
 static constexpr std::int64_t kMaxTicksStep = 1024;
+// Lever arm used on the robot to compute Htracker from Htracker_raw [m], tracker frame
+// (constant to 1e-7 m over test_3.bag). Default of htc.lever_arm: with it and
+// htc.yaw_offset = 0 the plugin reproduces Htracker. The 2026-12 calibration
+// (Parameters Calibration/ in the project) measured [0.5285, 0.3960] and 0.1166 rad.
+static constexpr double kLeverArmRobot[2] = {0.670, 0.31742};
 
 //   _____                 _   _
 //  |  ___|   _ _ __   ___| |_(_) ___  _ __  ___
@@ -113,13 +118,17 @@ static std::optional<std::int64_t> encoder_ticks(json const &msg, char const *ke
     return it2->get<std::int64_t>();
 }
 
-// Htracker pose of an htc message: planar position [m] and the two entries of
-// pose.R that give the yaw. nullopt if anything is missing or not numeric. Never throws.
+// Tracker pose of an htc message, from Htracker_raw (the tracker itself): planar
+// position [m] and the four entries of pose.R in the horizontal plane. The plugin moves
+// it to the wheel midpoint with its own lever arm (wheel_midpoint). Htracker, the
+// midpoint computed on the robot with a hardcoded lever arm, is not used: the
+// 2026-12 calibration found that lever arm wrong. nullopt if anything is missing or
+// not numeric. Never throws.
 struct HtcPose {
-    double x, y, r00, r10;
+    double x, y, r00, r01, r10, r11;
 };
 static std::optional<HtcPose> htc_pose(json const &msg) {
-    auto tr = msg.find("Htracker"); // the wheel midpoint, NOT Htracker_raw (the tracker)
+    auto tr = msg.find("Htracker_raw");
     if (tr == msg.end() || !tr->is_object())
         return std::nullopt;
     auto pose = tr->find("pose");
@@ -133,12 +142,19 @@ static std::optional<HtcPose> htc_pose(json const &msg) {
     json const &row0 = (*R)[0], &row1 = (*R)[1];
     if (!row0.is_array() || !row1.is_array() || row0.size() != 3 || row1.size() != 3)
         return std::nullopt;
-    json const *v[4] = {&(*pos)[0], &(*pos)[1], &row0[0], &row1[0]};
+    json const *v[6] = {&(*pos)[0], &(*pos)[1], &row0[0], &row0[1], &row1[0], &row1[1]};
     for (json const *e : v)
         if (!e->is_number() || !std::isfinite(e->get<double>()))
             return std::nullopt;
     return HtcPose{v[0]->get<double>(), v[1]->get<double>(), v[2]->get<double>(),
-                   v[3]->get<double>()};
+                   v[3]->get<double>(), v[4]->get<double>(), v[5]->get<double>()};
+}
+
+// Wheel midpoint from the tracker pose: p_m = p_raw - R d, d = [d_x, d_y, 0] the lever
+// arm in the tracker frame (only the horizontal rows of R are needed, d_z = 0).
+static void wheel_midpoint(HtcPose const &hp, double d_x, double d_y, double &x, double &y) {
+    x = hp.x - (hp.r00 * d_x + hp.r01 * d_y);
+    y = hp.y - (hp.r10 * d_x + hp.r11 * d_y);
 }
 
 // shortest readable text of a double, e.g. 0.088 -> "0.088"
@@ -188,7 +204,7 @@ public:
             if (topic == "htc") {
                 auto hp = htc_pose(input);
                 if (!hp) {
-                    _error = "htc message without a numeric Htracker.pose.position / R";
+                    _error = "htc message without a numeric Htracker_raw.pose.position / R";
                     return return_type::error;
                 }
                 double yaw = 0; // NOT pose.attitude[2]: on the bag it differs by up to pi
@@ -196,7 +212,10 @@ public:
                     _error = "htc: tracker x axis almost vertical, yaw undefined: sample ignored";
                     return return_type::error;
                 }
-                if (!_fusion.onHtc(*t, hp->x, hp->y, yaw)) {
+                yaw = wrap_pi(yaw + _htc_yaw_offset); // robot heading = tracker yaw + alpha
+                double x = 0, y = 0;
+                wheel_midpoint(*hp, _htc_lever_x, _htc_lever_y, x, y);
+                if (!_fusion.onHtc(*t, x, y, yaw)) {
                     _error = "non-increasing htc timestamp: sample ignored";
                     return return_type::error;
                 }
@@ -352,6 +371,7 @@ public:
             Parameters const def; // defaults of the encoder-gyro fusion
             _params["imu"]["bias"] = def.gyro_bias;       // nested: merge_patch keeps sigma_gyro
             _params["imu"]["max_age"] = def.gyro_max_age; //   from the INI next to these
+            _params["imu"]["scale"] = def.gyro_scale;
             _params["xi_straight"] = def.xi_straight;
             _params["xi_turn"] = def.xi_turn;
             _params["rho_speed_ref"] = def.rho_speed_ref;
@@ -365,6 +385,8 @@ public:
             _params["htc"]["gate_resync"] = def.gate_resync;
             _params["htc"]["init_samples"] = def.init_samples;
             _params["htc"]["coast_order"] = def.coast_order;
+            _params["htc"]["lever_arm"] = {kLeverArmRobot[0], kLeverArmRobot[1]};
+            _params["htc"]["yaw_offset"] = 0.0;
 
             _params.merge_patch(params);
 
@@ -384,12 +406,13 @@ public:
             if (!w)
                 add("wheel_base");
 
-            std::optional<double> s, bias, max_age;
+            std::optional<double> s, bias, max_age, scale;
             auto it = _params.find("imu");
             if (it != _params.end() && it->is_object()) {
                 s = positive(*it, "sigma_gyro");
                 bias = finite(*it, "bias"); // any sign
                 max_age = positive(*it, "max_age");
+                scale = positive(*it, "scale");
             }
             if (!s)
                 add("imu.sigma_gyro");
@@ -397,6 +420,8 @@ public:
                 add("imu.bias (finite number)");
             if (!max_age)
                 add("imu.max_age");
+            if (!scale)
+                add("imu.scale");
 
             auto xs = finite(_params, "xi_straight");
             if (!xs || *xs < 0)
@@ -456,6 +481,21 @@ public:
             }
             if (!h_co)
                 add("htc.coast_order (0, 1 or 2)");
+            std::optional<double> lever_x, lever_y, yaw_off;
+            if (hit != _params.end() && hit->is_object()) {
+                auto la = hit->find("lever_arm");
+                if (la != hit->end() && la->is_array() && la->size() == 2 &&
+                    (*la)[0].is_number() && (*la)[1].is_number() &&
+                    std::isfinite((*la)[0].get<double>()) && std::isfinite((*la)[1].get<double>())) {
+                    lever_x = (*la)[0].get<double>();
+                    lever_y = (*la)[1].get<double>();
+                }
+                yaw_off = finite(*hit, "yaw_offset");
+            }
+            if (!lever_x)
+                add("htc.lever_arm ([d_x, d_y], finite numbers)");
+            if (!yaw_off || std::fabs(*yaw_off) > kPi)
+                add("htc.yaw_offset (finite, |value| <= pi)");
 
             if (bad.empty()) {
                 _sigma_gyro = *s;
@@ -473,6 +513,10 @@ public:
                 _fusion_parameters.gate_resync = *h_rs;
                 _fusion_parameters.init_samples = static_cast<int>(*h_in);
                 _fusion_parameters.coast_order = *h_co;
+                _fusion_parameters.gyro_scale = *scale;
+                _htc_lever_x = *lever_x;
+                _htc_lever_y = *lever_y;
+                _htc_yaw_offset = *yaw_off;
                 _fusion = AsyncFusion(_fusion_parameters);
             } else {
                 _configured = false;
@@ -505,6 +549,9 @@ public:
             {"imu.sigma_gyro [rad/s]", fmt(_sigma_gyro)},
             {"imu.bias [rad/s]", fmt(_fusion_parameters.gyro_bias)},
             {"imu.max_age [s]", fmt(_fusion_parameters.gyro_max_age)},
+            {"imu.scale", fmt(_fusion_parameters.gyro_scale)},
+            {"htc.lever_arm [m] / yaw_offset [rad]",
+             "[" + fmt(_htc_lever_x) + ", " + fmt(_htc_lever_y) + "] / " + fmt(_htc_yaw_offset)},
             {"xi_straight / xi_turn", fmt(_fusion_parameters.xi_straight) + " / " +
                                           fmt(_fusion_parameters.xi_turn)},
             {"rho = f_rho(v / rho_speed_ref [m/s])",
@@ -537,6 +584,9 @@ private:
     // validated parameters, also shown by info()
     Parameters _fusion_parameters;
     double _sigma_gyro = 0;        // [rad/s]
+    double _htc_lever_x = 0, _htc_lever_y = 0; // [m] tracker position from the wheel midpoint,
+                                                //     tracker frame (htc.lever_arm)
+    double _htc_yaw_offset = 0;                 // [rad] robot heading - tracker yaw
     std::optional<double> _t_prev; // previous driver time [s]
     double _t_in = 0;              // current driver time [s]
     unsigned _n_imu = 0, _n_htc = 0;
